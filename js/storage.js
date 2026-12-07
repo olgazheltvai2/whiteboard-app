@@ -1,10 +1,16 @@
-// Cloud storage via GitHub REST API + WebP image compression + IndexedDB persistent cache + concurrency queue
+// Cloud storage via GitHub REST API + WebP image compression + IndexedDB persistent cache + serialized write queue & >1MB support
 
 import { IMAGE_LIMITS, STORAGE_KEYS, isGitHubConfigured } from './config.js';
 
 const IDB_NAME = 'whiteboard_asset_cache_v1';
 const IDB_STORE = 'assets';
 const MAX_CONCURRENT_ASSET_FETCHES = 6;
+const MIN_WRITE_GAP_MS = 350;
+const MAX_PUT_ATTEMPTS = 4;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function utf8ToBase64(str) {
   const bytes = new TextEncoder().encode(str);
@@ -62,6 +68,16 @@ function guessMime(path) {
   if (p.endsWith('.gif')) return 'image/gif';
   if (p.endsWith('.svg')) return 'image/svg+xml';
   return 'image/webp';
+}
+
+function extractApiMessage(errText) {
+  if (!errText) return '';
+  try {
+    const parsed = JSON.parse(errText);
+    return parsed?.message || '';
+  } catch {
+    return String(errText).slice(0, 160);
+  }
 }
 
 // Lightweight IndexedDB wrapper for caching private GitHub image Blobs on disk
@@ -141,6 +157,10 @@ export class StorageService {
     this._fetchQueue = [];
     this._activeFetches = 0;
     this._rateLimitedUntil = 0;
+
+    // Strict sequential queue for GitHub write commits (prevents 409 conflicts & secondary rate limits)
+    this._writeQueue = Promise.resolve();
+    this._lastWriteFinishedAt = 0;
   }
 
   setRemoteAssetResolver(fn) {
@@ -192,15 +212,56 @@ export class StorageService {
 
   _contentsUrl(path, includeRef = false) {
     const { owner, repo, branch } = this.config;
-    const encodedPath = path.split('/').map(encodeURIComponent).join('/');
-    const base = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodedPath}`;
+    const cleanPath = String(path || '').replace(/^\/+|\/+$/g, '');
+    const encodedPath = cleanPath ? cleanPath.split('/').map(encodeURIComponent).join('/') : '';
+    const base = encodedPath
+      ? `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodedPath}`
+      : `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents`;
     return includeRef ? `${base}?ref=${encodeURIComponent(branch)}` : base;
   }
 
-  _checkRateLimitResponse(res) {
-    if (res.status === 429 || (res.status === 403 && res.headers.get('X-RateLimit-Remaining') === '0')) {
+  _enqueueWrite(taskFn) {
+    const run = async () => {
+      const elapsed = Date.now() - this._lastWriteFinishedAt;
+      if (elapsed < MIN_WRITE_GAP_MS) {
+        await sleep(MIN_WRITE_GAP_MS - elapsed);
+      }
+      try {
+        return await taskFn();
+      } finally {
+        this._lastWriteFinishedAt = Date.now();
+      }
+    };
+
+    const resultPromise = this._writeQueue.then(run, run);
+    // Keep internal queue chain alive even if one write fails
+    this._writeQueue = resultPromise.catch(() => {});
+    return resultPromise;
+  }
+
+  _isRateLimitError(res, errText = '') {
+    if (res.status === 429) return true;
+    if (res.status === 403) {
+      if (res.headers.get('X-RateLimit-Remaining') === '0') return true;
+      if (res.headers.get('Retry-After')) return true;
+      const lower = String(errText || '').toLowerCase();
+      if (lower.includes('rate limit') || lower.includes('secondary rate') || lower.includes('abuse')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  _checkRateLimitResponse(res, errText = '') {
+    if (this._isRateLimitError(res, errText)) {
+      const retryAfterSec = Number(res.headers.get('Retry-After') || 0);
       const resetEpoch = Number(res.headers.get('X-RateLimit-Reset') || 0);
-      const waitMs = resetEpoch > 0 ? Math.max(15000, resetEpoch * 1000 - Date.now()) : 60000;
+      let waitMs = 60000;
+      if (retryAfterSec > 0) {
+        waitMs = Math.max(15000, retryAfterSec * 1000);
+      } else if (resetEpoch > 0) {
+        waitMs = Math.max(15000, resetEpoch * 1000 - Date.now());
+      }
       const now = Date.now();
       const firstNotice = now > this._rateLimitedUntil;
       this._rateLimitedUntil = now + Math.min(waitMs, 10 * 60 * 1000);
@@ -210,6 +271,34 @@ export class StorageService {
       return true;
     }
     return false;
+  }
+
+  _formatGitHubError(status, errText = '', path = '') {
+    const apiMsg = extractApiMessage(errText);
+    const lower = `${apiMsg} ${errText}`.toLowerCase();
+
+    if (status === 401) {
+      return 'Токен GitHub недійсний або прострочений (401). Оновіть його у Налаштуваннях.';
+    }
+    if (status === 429 || (status === 403 && (lower.includes('rate limit') || lower.includes('abuse')))) {
+      return `Тимчасове обмеження частоти запитів GitHub (${status}). Зачекайте 1 хв і натисніть «Зберегти».`;
+    }
+    if (status === 403) {
+      return `Немає доступу до запису на GitHub (403)${apiMsg ? `: ${apiMsg}` : ''}.`;
+    }
+    if (status === 404) {
+      return `Репозиторій або гілку не знайдено (404): ${path}.`;
+    }
+    if (status === 409) {
+      return 'Конфлікт версій на GitHub (409) — файл одночасно змінювався. Спробуйте зберегти ще раз.';
+    }
+    if (status === 422) {
+      return `Некоректний стан файлу на GitHub (422)${apiMsg ? `: ${apiMsg}` : ''}.`;
+    }
+    if (status >= 500) {
+      return `Тимчасовий збій серверів GitHub (${status}). Спробуйте зберегти трохи пізніше.`;
+    }
+    return `GitHub помилка (${status})${apiMsg ? `: ${apiMsg}` : ''}`;
   }
 
   async testConnection(testCfg) {
@@ -249,6 +338,51 @@ export class StorageService {
     }
   }
 
+  // Fallback for files larger than GitHub's 1 MB /contents GET limit (works up to 100 MB)
+  async _getLargeFileMetaFromDir(path, signal = null) {
+    const cleanPath = String(path || '').replace(/^\/+|\/+$/g, '');
+    const lastSlash = cleanPath.lastIndexOf('/');
+    const dirPath = lastSlash === -1 ? '' : cleanPath.slice(0, lastSlash);
+    const fileName = lastSlash === -1 ? cleanPath : cleanPath.slice(lastSlash + 1);
+
+    const opts = { headers: this._headers(), cache: 'no-store' };
+    if (signal) opts.signal = signal;
+
+    // 1) Fast path: list parent directory (e.g. "boards")
+    const dirRes = await fetch(this._contentsUrl(dirPath, true), opts);
+    if (dirRes.ok) {
+      const entries = await dirRes.json();
+      if (Array.isArray(entries)) {
+        const match = entries.find((item) => item && (item.path === cleanPath || item.name === fileName));
+        if (match && match.sha) {
+          this.shaCache.set(path, match.sha);
+          return {
+            exists: true,
+            data: { sha: match.sha, content: null, size: match.size || 0 }
+          };
+        }
+      }
+    }
+
+    // 2) Fallback for directories with >1000 files: Git Trees API
+    const { owner, repo, branch } = this.config;
+    const treeUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees/${encodeURIComponent(branch)}?recursive=1`;
+    const treeRes = await fetch(treeUrl, opts);
+    if (treeRes.ok) {
+      const treeData = await treeRes.json();
+      const match = (treeData.tree || []).find((item) => item && item.path === cleanPath);
+      if (match && match.sha) {
+        this.shaCache.set(path, match.sha);
+        return {
+          exists: true,
+          data: { sha: match.sha, content: null, size: match.size || 0 }
+        };
+      }
+    }
+
+    return { exists: false };
+  }
+
   async _getFileMeta(path, signal = null) {
     const opts = {
       headers: this._headers(),
@@ -257,8 +391,19 @@ export class StorageService {
     if (signal) opts.signal = signal;
     const res = await fetch(this._contentsUrl(path, true), opts);
     if (res.status === 404) return { exists: false };
-    this._checkRateLimitResponse(res);
-    if (!res.ok) throw new Error(`GitHub GET ${path} failed (${res.status})`);
+
+    if (!res.ok) {
+      const errText = await res.text();
+      if (
+        res.status === 403 &&
+        (errText.includes('too_large') || errText.includes('1 MB') || errText.toLowerCase().includes('too large'))
+      ) {
+        return this._getLargeFileMetaFromDir(path, signal);
+      }
+      this._checkRateLimitResponse(res, errText);
+      throw new Error(this._formatGitHubError(res.status, errText, path));
+    }
+
     const data = await res.json();
     if (data.sha) this.shaCache.set(path, data.sha);
     return { exists: true, data };
@@ -280,56 +425,112 @@ export class StorageService {
     const opts = { headers: this._headers(), cache: 'no-store' };
     if (signal) opts.signal = signal;
     const res = await fetch(url, opts);
-    this._checkRateLimitResponse(res);
-    if (!res.ok) throw new Error(`GitHub Blob ${sha} failed (${res.status})`);
+    if (!res.ok) {
+      const errText = await res.text();
+      this._checkRateLimitResponse(res, errText);
+      throw new Error(this._formatGitHubError(res.status, errText, `blob/${sha}`));
+    }
     const data = await res.json();
     return data.content;
   }
 
   async putBase64(path, base64Content, message) {
-    let sha = this.shaCache.get(path);
-    if (!sha) {
-      try {
-        const meta = await this._getFileMeta(path);
-        if (meta.exists) sha = meta.data.sha;
-      } catch {
-        // Ignore if file doesn't exist yet
+    return this._enqueueWrite(async () => {
+      let sha = this.shaCache.get(path);
+      if (!sha) {
+        try {
+          const meta = await this._getFileMeta(path);
+          if (meta.exists) sha = meta.data.sha;
+        } catch (err) {
+          // Ignore 404 / non-existent file; let PUT attempt creation
+          console.warn(`Pre-fetch SHA skipped for ${path}:`, err?.message || err);
+        }
       }
-    }
 
-    const doPut = async (currentSha) => {
-      const body = {
-        message,
-        content: base64Content,
-        branch: this.config.branch
+      const doPut = async (currentSha) => {
+        const body = {
+          message,
+          content: base64Content,
+          branch: this.config.branch
+        };
+        if (currentSha) body.sha = currentSha;
+        return fetch(this._contentsUrl(path, false), {
+          method: 'PUT',
+          headers: this._headers(true),
+          body: JSON.stringify(body)
+        });
       };
-      if (currentSha) body.sha = currentSha;
-      return fetch(this._contentsUrl(path, false), {
-        method: 'PUT',
-        headers: this._headers(true),
-        body: JSON.stringify(body)
-      });
-    };
 
-    let res = await doPut(sha);
+      let lastError = null;
 
-    if (res.status === 409 || res.status === 422) {
-      const meta = await this._getFileMeta(path);
-      const freshSha = meta.exists ? meta.data.sha : undefined;
-      res = await doPut(freshSha);
-    }
+      for (let attempt = 1; attempt <= MAX_PUT_ATTEMPTS; attempt++) {
+        let res;
+        try {
+          res = await doPut(sha);
+        } catch (netErr) {
+          lastError = new Error('Немає зв’язку з інтернетом або GitHub.');
+          if (attempt < MAX_PUT_ATTEMPTS) {
+            await sleep(900 * attempt);
+            continue;
+          }
+          throw lastError;
+        }
 
-    if (!res.ok) {
-      this._checkRateLimitResponse(res);
-      const text = await res.text();
-      throw new Error(`GitHub PUT ${path} failed (${res.status}): ${text}`);
-    }
+        if (res.ok) {
+          const saved = await res.json();
+          if (saved.content && saved.content.sha) {
+            this.shaCache.set(path, saved.content.sha);
+          }
+          return saved;
+        }
 
-    const saved = await res.json();
-    if (saved.content && saved.content.sha) {
-      this.shaCache.set(path, saved.content.sha);
-    }
-    return saved;
+        const errText = await res.text();
+
+        // 409 Conflict / 422 SHA mismatch (e.g. concurrent commit or another open tab)
+        if (res.status === 409 || res.status === 422) {
+          lastError = new Error(this._formatGitHubError(res.status, errText, path));
+          if (attempt < MAX_PUT_ATTEMPTS) {
+            await sleep(450 * attempt + Math.floor(Math.random() * 250));
+            try {
+              const meta = await this._getFileMeta(path);
+              sha = meta.exists ? meta.data.sha : undefined;
+            } catch {
+              // Keep retrying with current/cleared SHA if meta refresh fails transiently
+            }
+            continue;
+          }
+          throw lastError;
+        }
+
+        // 403 / 429 Secondary rate limit with short Retry-After
+        if (this._isRateLimitError(res, errText)) {
+          const retryAfterSec = Number(res.headers.get('Retry-After') || 0);
+          const waitMs = retryAfterSec > 0 ? retryAfterSec * 1000 : 1500 * attempt;
+          lastError = new Error(this._formatGitHubError(res.status, errText, path));
+          if (attempt < MAX_PUT_ATTEMPTS && waitMs <= 15000) {
+            await sleep(waitMs);
+            continue;
+          }
+          this._checkRateLimitResponse(res, errText);
+          throw lastError;
+        }
+
+        // 5xx temporary GitHub outage
+        if (res.status >= 500 && res.status < 600) {
+          lastError = new Error(this._formatGitHubError(res.status, errText, path));
+          if (attempt < MAX_PUT_ATTEMPTS) {
+            await sleep(1000 * attempt);
+            continue;
+          }
+          throw lastError;
+        }
+
+        // Non-retryable error (401, 403 permission denied, 404, etc.)
+        throw new Error(this._formatGitHubError(res.status, errText, path));
+      }
+
+      throw lastError || new Error(`Не вдалося зберегти ${path} на GitHub.`);
+    });
   }
 
   async putJson(path, obj, message) {
@@ -338,24 +539,39 @@ export class StorageService {
   }
 
   async deleteFile(path, message) {
-    let sha = this.shaCache.get(path);
-    if (!sha) {
-      const meta = await this._getFileMeta(path);
-      if (!meta.exists) return;
-      sha = meta.data.sha;
-    }
-    const res = await fetch(this._contentsUrl(path, false), {
-      method: 'DELETE',
-      headers: this._headers(true),
-      body: JSON.stringify({
-        message,
-        sha,
-        branch: this.config.branch
-      })
+    return this._enqueueWrite(async () => {
+      let sha = this.shaCache.get(path);
+      if (!sha) {
+        const meta = await this._getFileMeta(path);
+        if (!meta.exists) return;
+        sha = meta.data.sha;
+      }
+
+      const doDelete = (currentSha) => fetch(this._contentsUrl(path, false), {
+        method: 'DELETE',
+        headers: this._headers(true),
+        body: JSON.stringify({
+          message,
+          sha: currentSha,
+          branch: this.config.branch
+        })
+      });
+
+      let res = await doDelete(sha);
+      if (res.status === 409 || res.status === 422) {
+        await sleep(500);
+        const meta = await this._getFileMeta(path);
+        if (!meta.exists) {
+          this.shaCache.delete(path);
+          return;
+        }
+        res = await doDelete(meta.data.sha);
+      }
+
+      if (res.ok || res.status === 404) {
+        this.shaCache.delete(path);
+      }
     });
-    if (res.ok || res.status === 404) {
-      this.shaCache.delete(path);
-    }
   }
 
   // --- High-level Board Index & Board CRUD ---

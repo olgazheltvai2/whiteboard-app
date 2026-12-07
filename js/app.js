@@ -26,6 +26,10 @@ import { LiveSessionManager } from './live.js';
 
 const $ = (id) => document.getElementById(id);
 
+const AUTOSAVE_DEBOUNCE_MS = 4000;
+const INDEX_TOUCH_INTERVAL_MS = 3 * 60 * 1000;
+const AUTO_RETRY_SAVE_MS = 15000;
+
 class WhiteboardApp {
   constructor() {
     this.ghConfig = loadGitHubConfig();
@@ -37,7 +41,13 @@ class WhiteboardApp {
     this.currentBoard = null;
     this.isDirty = false;
     this.isSaving = false;
+    this.saveQueued = false;
+    this.saveQueuedManual = false;
+    this._saveVersion = 0;
+    this._lastIndexTouchAt = 0;
+    this._activeSavePromise = null;
     this.autosaveTimer = null;
+    this.retrySaveTimer = null;
     this.modalBoardMode = 'create';
     this.modalBoardEditId = null;
     this.modalMarkerEditId = null;
@@ -225,7 +235,7 @@ class WhiteboardApp {
 
     this.storage.setRemoteAssetResolver((path) => this.live.resolveRoomAsset(path));
     this.storage.setRateLimitHandler((mins) => {
-      this.toast(`⏳ Ліміт GitHub тимчасово вичерпано. Кешовані фото працюють, нові завантажаться через ~${mins} хв.`);
+      this.toast(`⏳ Ліміт GitHub тимчасово вичерпано. Кешовані фото працюють, нові завантажаться через ~${mins} хв.`, 6500);
     });
   }
 
@@ -442,6 +452,11 @@ class WhiteboardApp {
     });
 
     $('btn-save-now').addEventListener('click', (e) => { e.currentTarget.blur(); this.saveCurrentBoard(true); });
+    $('sync-status').addEventListener('click', () => {
+      if ($('sync-status').classList.contains('status-error') && !this.isStudentMode) {
+        this.saveCurrentBoard(true);
+      }
+    });
     $('btn-clear-drawings').addEventListener('click', (e) => {
       e.currentTarget.blur();
       if (this.drawing.clearAllDrawings()) {
@@ -1166,8 +1181,8 @@ class WhiteboardApp {
       }
     } catch (err) {
       console.error(err);
-      this.setStatus('error', 'Помилка GitHub');
-      this.toast(`Помилка підключення: ${err.message}`);
+      this.setStatus('error', 'Помилка GitHub', err.message);
+      this.toast(`Помилка підключення: ${err.message}`, 7000);
       this._openSettingsModal('tab-github');
     }
   }
@@ -1266,7 +1281,7 @@ class WhiteboardApp {
       this._copyInviteLink();
     } catch (err) {
       console.error(err);
-      this.toast(`Не вдалося запустити урок: ${err.message}`);
+      this.toast(`Не вдалося запустити урок: ${err.message}`, 6000);
       btn.textContent = '📡 Спільний урок';
     } finally {
       btn.disabled = false;
@@ -1444,13 +1459,21 @@ class WhiteboardApp {
   // --- BOARD OPEN / SAVE / HISTORY ---
 
   async openBoard(boardId, preloadedData = null) {
+    clearTimeout(this.autosaveTimer);
+    clearTimeout(this.retrySaveTimer);
+
     if (this.live.isActive() && this.live.isTeacher()) {
       await this._stopLiveSession();
     }
+    if (this._activeSavePromise) {
+      await this._activeSavePromise;
+    }
     if (this.currentBoard && this.isDirty) {
-      await this.saveCurrentBoard(false);
+      await this.saveCurrentBoard(false, { syncIndex: true });
     }
 
+    this.saveQueued = false;
+    this.saveQueuedManual = false;
     this.setStatus('saving', 'Відкриття...');
     try {
       const data = preloadedData || (await this.storage.loadBoard(boardId));
@@ -1491,6 +1514,8 @@ class WhiteboardApp {
       this.history.maxSteps = isHugeBoard ? 10 : 60;
       this.history.reset(this._getSnapshot());
       this.isDirty = false;
+      this._saveVersion = 0;
+      this._lastIndexTouchAt = Date.now();
       this.teleportHistory = [];
       this._updateTeleportBackUI();
       $('bg-style-popover').classList.add('hidden');
@@ -1500,8 +1525,8 @@ class WhiteboardApp {
         this.storage.isCloudReady() ? 'Збережено ✓' : 'Локально');
     } catch (err) {
       console.error(err);
-      this.setStatus('error', 'Помилка завантаження');
-      this.toast(`Не вдалося відкрити дошку: ${err.message}`);
+      this.setStatus('error', 'Помилка завантаження', err.message);
+      this.toast(`Не вдалося відкрити дошку: ${err.message}`, 7000);
     }
   }
 
@@ -1646,44 +1671,114 @@ class WhiteboardApp {
   _markDirty() {
     if (this.isStudentMode) return;
     this.isDirty = true;
-    this.setStatus('dirty', 'Є зміни...');
+    this._saveVersion += 1;
+    clearTimeout(this.retrySaveTimer);
+    if (!this.isSaving) {
+      this.setStatus('dirty', 'Є зміни...');
+    }
     clearTimeout(this.autosaveTimer);
     this.autosaveTimer = setTimeout(() => {
       this.saveCurrentBoard(false);
-    }, 2400);
+    }, AUTOSAVE_DEBOUNCE_MS);
   }
 
-  async saveCurrentBoard(manual = false) {
-    if (!this.currentBoard || this.isStudentMode || this.isSaving) return;
+  async saveCurrentBoard(manual = false, { syncIndex = false } = {}) {
+    if (!this.currentBoard || this.isStudentMode) return;
+
+    if (this.isSaving) {
+      this.saveQueued = true;
+      if (manual) this.saveQueuedManual = true;
+      return this._activeSavePromise;
+    }
 
     clearTimeout(this.autosaveTimer);
+    clearTimeout(this.retrySaveTimer);
     this.isSaving = true;
     this.setStatus('saving', 'Збереження...');
 
-    try {
-      this.currentBoard.objects = this.objects.getObjects();
-      this.currentBoard.strokes = this.drawing.getStrokes();
-      this.currentBoard.viewport = {
-        x: Math.round(this.viewport.x),
-        y: Math.round(this.viewport.y),
-        zoom: Number(this.viewport.zoom.toFixed(3))
-      };
-      this.currentBoard.updatedAt = new Date().toISOString();
+    const boardToSave = this.currentBoard;
+    const startedVersion = this._saveVersion;
 
-      await this.storage.saveBoard(this.currentBoard);
-      await this.boards.touchBoard(this.currentBoard.id);
+    const runSave = async () => {
+      try {
+        boardToSave.objects = this.objects.getObjects();
+        boardToSave.strokes = this.drawing.getStrokes();
+        boardToSave.viewport = {
+          x: Math.round(this.viewport.x),
+          y: Math.round(this.viewport.y),
+          zoom: Number(this.viewport.zoom.toFixed(3))
+        };
+        boardToSave.updatedAt = new Date().toISOString();
 
-      this.isDirty = false;
-      this.setStatus(this.storage.isCloudReady() ? 'saved' : 'local',
-        this.storage.isCloudReady() ? 'Збережено ✓' : 'Збережено локально');
-      if (manual) this.toast('Дошку збережено!');
-    } catch (err) {
-      console.error(err);
-      this.setStatus('error', 'Помилка збереження');
-      this.toast(`Помилка збереження: ${err.message}`);
-    } finally {
-      this.isSaving = false;
-    }
+        await this.storage.saveBoard(boardToSave);
+
+        // Update sidebar timestamp immediately; only commit index.json to GitHub periodically or on manual/switch save
+        const now = Date.now();
+        const shouldSyncIndex =
+          !this.storage.isCloudReady() ||
+          manual ||
+          syncIndex ||
+          now - this._lastIndexTouchAt >= INDEX_TOUCH_INTERVAL_MS;
+
+        try {
+          await this.boards.touchBoard(boardToSave.id, { syncCloud: shouldSyncIndex });
+          if (shouldSyncIndex) this._lastIndexTouchAt = now;
+        } catch (touchErr) {
+          // Non-fatal: the board file itself is already safely saved
+          console.warn('Index timestamp update skipped:', touchErr);
+        }
+
+        if (this.currentBoard === boardToSave) {
+          if (this._saveVersion === startedVersion) {
+            this.isDirty = false;
+            this.setStatus(
+              this.storage.isCloudReady() ? 'saved' : 'local',
+              this.storage.isCloudReady() ? 'Збережено ✓' : 'Збережено локально'
+            );
+            if (manual) this.toast('Дошку збережено!');
+          } else {
+            // New edits occurred while saving — queue a follow-up save so nothing is lost
+            this.isDirty = true;
+            this.saveQueued = true;
+          }
+        }
+      } catch (err) {
+        console.error('Save error:', err);
+        if (this.currentBoard === boardToSave) {
+          this.isDirty = true;
+          const msg = err?.message || String(err);
+          this.setStatus('error', 'Помилка збереження', `${msg} (натисніть, щоб повторити)`);
+          this.toast(`Помилка збереження: ${msg}`, 7000);
+
+          // Automatically retry once after 15s unless it's an invalid/expired token (401)
+          if (!msg.includes('(401)')) {
+            clearTimeout(this.retrySaveTimer);
+            this.retrySaveTimer = setTimeout(() => {
+              if (this.currentBoard === boardToSave && this.isDirty && !this.isSaving) {
+                this.saveCurrentBoard(false);
+              }
+            }, AUTO_RETRY_SAVE_MS);
+          }
+        }
+      } finally {
+        this.isSaving = false;
+        this._activeSavePromise = null;
+
+        if (this.saveQueued && this.currentBoard === boardToSave) {
+          const nextManual = this.saveQueuedManual;
+          this.saveQueued = false;
+          this.saveQueuedManual = false;
+          this.autosaveTimer = setTimeout(() => {
+            if (this.currentBoard === boardToSave && (this.isDirty || nextManual)) {
+              this.saveCurrentBoard(nextManual);
+            }
+          }, 400);
+        }
+      }
+    };
+
+    this._activeSavePromise = runSave();
+    return this._activeSavePromise;
   }
 
   async _handleImageInsert(file, worldPoint = null) {
@@ -1700,7 +1795,7 @@ class WhiteboardApp {
       }
     } catch (err) {
       console.error(err);
-      this.toast(`Помилка вставки картинки: ${err.message}`);
+      this.toast(`Помилка вставки картинки: ${err.message}`, 7000);
     }
   }
 
@@ -2052,12 +2147,12 @@ class WhiteboardApp {
         badge.textContent = folder ? `📁 ${folder}` : '';
         badge.classList.toggle('hidden', !folder);
         this.live.syncBoardMeta({ title });
-        await this.saveCurrentBoard(false);
+        await this.saveCurrentBoard(false, { syncIndex: true });
       }
       this.toast('Дані дошки оновлено');
     } else {
       if (this.currentBoard && this.isDirty) {
-        await this.saveCurrentBoard(false);
+        await this.saveCurrentBoard(false, { syncIndex: true });
       }
       const created = await this.boards.createBoard(title, folder);
       await this.openBoard(created.id, created);
@@ -2159,19 +2254,21 @@ class WhiteboardApp {
     this.toast('🔥 Firebase підключено! Тепер можна натискати «📡 Спільний урок».');
   }
 
-  setStatus(kind, text) {
+  setStatus(kind, text, detail = '') {
     const el = $('sync-status');
     el.className = `sync-status status-${kind}`;
     el.textContent = text;
+    el.title = detail || (kind === 'error' ? 'Натисніть, щоб спробувати зберегти ще раз' : 'Статус збереження');
+    el.style.cursor = kind === 'error' ? 'pointer' : '';
   }
 
-  toast(msg) {
+  toast(msg, duration = 2900) {
     const container = $('toast-container');
     const div = document.createElement('div');
     div.className = 'toast';
     div.textContent = msg;
     container.appendChild(div);
-    setTimeout(() => div.remove(), 2900);
+    setTimeout(() => div.remove(), duration);
   }
 }
 

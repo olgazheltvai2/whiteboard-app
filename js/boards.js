@@ -124,11 +124,20 @@ export class BoardsManager {
   }
 
   // Preserves custom drag-and-drop sequence (does NOT re-sort by date!)
-  async touchBoard(id) {
+  // Pass { syncCloud: false } during routine autosaves to avoid redundant GitHub commits on index.json
+  async touchBoard(id, { syncCloud = true } = {}) {
+    const now = new Date().toISOString();
+    const localMeta = this.index.boards.find((b) => b.id === id);
+    if (localMeta) {
+      localMeta.updatedAt = now;
+      this.render();
+    }
+    if (!syncCloud) return;
+
     await this._mutateIndexSafely((idx) => {
       const meta = idx.boards.find((b) => b.id === id);
       if (!meta) return;
-      meta.updatedAt = new Date().toISOString();
+      meta.updatedAt = now;
     });
   }
 
